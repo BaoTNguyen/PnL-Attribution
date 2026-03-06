@@ -1,0 +1,504 @@
+---
+title: "WTI Options Portfolio: Full Greek P&L Attribution"
+date: "`r Sys.Date()`"
+author: "Bao Nguyen"
+format:
+  html:
+    theme: cosmo
+    embed-resources: true
+    page-layout: full
+    toc: true
+    toc-location: left
+    grid:
+      margin-width: 200px
+      body-width: 1000px
+    resource:
+      - "*.js"
+      - "*.mp3"
+editor: source
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+options(scipen = 999)
+library(tidyverse)
+library(gt)
+library(RTL)
+library(gridExtra)
+
+F_0  <- 73.00
+r    <- 0.04
+mult <- 1000
+
+port <- dplyr::tribble(
+  ~pos, ~type,   ~K,     ~T2M,   ~sigma,  ~n,
+  "P1", "put",   70.00,  3/12,   0.3500,  +2000L,
+  "P2", "put",   55.00,  3/12,   0.4200,  -2000L,
+  "P3", "call",  80.00,  3/12,   0.3000,  -2000L
+)
+```
+
+
+
+```{r exposure_table, include=FALSE}
+dplyr::tribble(
+  ~Position, ~Type,  ~`Strike K ($/bbl)`, ~Maturity, ~`Impl. Vol`, ~Contracts,
+  "P1", "Put",  70.00, "3M", "35.00%", "+2,000 long",
+  "P2", "Put",  55.00, "3M", "42.00%", "-2,000 short",
+  "P3", "Call", 80.00, "3M", "30.00%", "-2,000 short"
+) %>%
+  gt::gt() %>%
+  gt::tab_header(
+    title    = "WTI Options Portfolio",
+    subtitle = "Three-way collar: long put spread + short OTM call  |  F\u2080 = $73/bbl"
+  ) %>%
+  gt::fmt_number(columns = `Strike K ($/bbl)`, decimals = 2)
+```
+
+
+## Question 1 
+
+
+```{r q1}
+library(patchwork)
+
+step_spot  <- 1.00
+step_vol  <- 0.01
+step_time <- 1 / 365
+
+black76 <- function(F, K, T2M, sigma, type) {
+  RTL::GBSOption(S = F, X = K, T2M = T2M, r = r, b = 0, sigma = sigma, type = type)$price
+}
+
+diff_delta <- function(F, K, T2M, sigma, type) {
+  (black76(F + step_spot, K, T2M, sigma, type) - black76(F - step_spot, K, T2M, sigma, type)) / (2 * step_spot)
+}
+
+diff_gamma <- function(F, K, T2M, sigma, type) {
+  price_base  <- black76(F, K, T2M, sigma, type)
+  price_up <- black76(F + step_spot, K, T2M, sigma, type)
+  price_down <- black76(F - step_spot, K, T2M, sigma, type)
+  (price_up - 2 * price_base + price_down) / step_spot^2
+}
+
+diff_vega <- function(F, K, T2M, sigma, type) {
+  (black76(F, K, T2M, sigma + step_vol, type) - black76(F, K, T2M, sigma - step_vol, type)) / (2 * step_vol * 100)
+}
+
+diff_theta <- function(F, K, T2M, sigma, type) {
+  black76(F, K, T2M - step_time, sigma, type) - black76(F, K, T2M, sigma, type)
+}
+
+# Greeks at each position
+port_greeks <- port %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(
+    delta = diff_delta(F_0, K, T2M, sigma, type),
+    gamma = diff_gamma(F_0, K, T2M, sigma, type),
+    vega = diff_vega(F_0, K, T2M, sigma, type),
+    theta = diff_theta(F_0, K, T2M, sigma, type),
+    delta_dollar = delta * n * mult,
+    gamma_dollar = gamma * n * mult,
+    vega_dollar = vega * n * mult,
+    theta_dollar = theta * n * mult
+  ) %>%
+  dplyr::ungroup()
+
+# Numerical Greeks table at current price
+port_greeks %>%
+  dplyr::select(pos, delta, gamma, vega, theta) %>%
+  gt::gt() %>%
+  gt::tab_header(
+    title = "Numerical Greeks at $73/bbl",
+  ) %>%
+  gt::cols_label(
+    pos = "Position",
+    delta = "Delta",
+    gamma = "Gamma",
+    vega = "Vega",
+    theta = "Theta (daily)"
+  ) %>%
+  gt::fmt_number(columns = c(delta, gamma, vega, theta), decimals = 3)
+
+F_grid <- seq(50, 100, by = 0.5)
+
+greek_curves <- purrr::map_dfr(F_grid, function(f) {
+  port %>%
+    dplyr::rowwise() %>%
+    dplyr::mutate(
+      F_values = f,
+      delta_dollar = diff_delta(f, K, T2M, sigma, type) * n * mult,
+      gamma_dollar = diff_gamma(f, K, T2M, sigma, type) * n * mult,
+      vega_dollar = diff_vega(f, K, T2M, sigma, type) * n * mult,
+      theta_dollar = diff_theta(f, K, T2M, sigma, type) * n * mult
+    ) %>%
+    dplyr::select(pos, F_values, delta_dollar, gamma_dollar, vega_dollar, theta_dollar)
+}) %>%
+  dplyr::ungroup()
+
+```
+
+For step size selection:
+
+- Given the positions' strikes, the current price and price range to analyze, a delta and gamma step size of $1 is appropriate for estimating price dynamics
+
+- Despite higher volatilities across all positions, a vega step size of 1% is still suitable as relative changes with this step size are small
+
+- With 3 months left to expiry, a theta step size of 1 day is reasonable for this period. For any options with a short expiry of less than 1 month, lowering to half a day fits better for estimating time decay
+
+Based on the above numerical Greeks and these step sizes, we get the following Greek plots:
+
+```{r,echo=FALSE}
+vline <- ggplot2::geom_vline(xintercept = F_0, linetype = "dashed", colour = "grey")
+
+plot_delta <- ggplot2::ggplot(greek_curves, ggplot2::aes(F_values, delta_dollar, colour = pos)) +
+  ggplot2::geom_line(linewidth = 0.8) + vline +
+  ggplot2::scale_y_continuous(labels = scales::label_dollar(scale = 1e-6, suffix = "M")) +
+  ggplot2::labs(title = "Dollar Delta", x = "F ($/bbl)", y = "Delta", colour = NULL) +
+  ggplot2::theme_minimal()
+
+plot_gamma <- ggplot2::ggplot(greek_curves, ggplot2::aes(F_values, gamma_dollar, colour = pos)) +
+  ggplot2::geom_line(linewidth = 0.8) + vline +
+  ggplot2::scale_y_continuous(labels = scales::label_dollar(scale = 1e-3, suffix = "K")) +
+  ggplot2::labs(title = "Dollar Gamma", x = "F ($/bbl)", y = "Gamma", colour = NULL) +
+  ggplot2::theme_minimal()
+
+plot_vega <- ggplot2::ggplot(greek_curves, ggplot2::aes(F_values, vega_dollar, colour = pos)) +
+  ggplot2::geom_line(linewidth = 0.8) + vline +
+  ggplot2::scale_y_continuous(labels = scales::label_dollar(scale = 1e-3, suffix = "K")) +
+  ggplot2::labs(title = "Dollar Vega", x = "F ($/bbl)", y = "Vega", colour = NULL) +
+  ggplot2::theme_minimal()
+
+plot_theta <- ggplot2::ggplot(greek_curves, ggplot2::aes(F_values, theta_dollar, colour = pos)) +
+  ggplot2::geom_line(linewidth = 0.8) + vline +
+  ggplot2::scale_y_continuous(labels = scales::label_dollar(scale = 1e-3, suffix = "K")) +
+  ggplot2::labs(title = "Dollar Theta (per day)", x = "F ($/bbl)", y = "Theta", colour = NULL) +
+  ggplot2::theme_minimal()
+
+(plot_delta + plot_gamma) / (plot_vega + plot_theta) +
+  patchwork::plot_annotation(
+    title = "Position Greeks vs WTI Futures Price",
+    theme = ggplot2::theme(plot.title = ggplot2::element_text(size = 13, face = "bold"))
+  ) +
+  patchwork::plot_layout(guides = "collect") &
+  ggplot2::theme(legend.position = "right")
+
+```
+
+Across the entire portfolio, we get:
+
+```{r}
+port_gamma <- greek_curves %>%
+  dplyr::group_by(F_values) %>%
+  dplyr::summarise(port_gamma_dollar = sum(gamma_dollar), .groups = "drop")
+
+port_mtm <- purrr::map_dfr(F_grid, function(f) {
+  mtm <- port %>%
+    dplyr::rowwise() %>%
+    dplyr::mutate(val = black76(f, K, T2M, sigma, type) * n * mult) %>%
+    dplyr::ungroup() %>%
+    dplyr::summarise(port_mtm = sum(val)) %>%
+    dplyr::pull(port_mtm)
+  tibble::tibble(F_values = f, port_mtm = mtm)
+})
+```
+
+```{r, echo=FALSE}
+plot_port_mtm <- ggplot2::ggplot(port_mtm, ggplot2::aes(F_values, port_mtm)) +
+  ggplot2::geom_line(linewidth = 0.9, colour = "blue") +
+  ggplot2::geom_vline(xintercept = F_0, linetype = "dashed", colour = "grey") +
+  ggplot2::scale_y_continuous(labels = scales::label_dollar(scale = 1e-6, suffix = "M")) +
+  ggplot2::labs(title = "Portfolio MTM", x = "F ($/bbl)", y = "$") +
+  ggplot2::theme_minimal()
+
+plot_port_gamma <- ggplot2::ggplot(port_gamma, ggplot2::aes(F_values, port_gamma_dollar)) +
+  ggplot2::geom_line(linewidth = 0.9, colour = "red") +
+  ggplot2::geom_hline(yintercept = 0, linetype = "dotted", colour = "grey") +
+  ggplot2::geom_vline(xintercept = F_0, linetype = "dashed", colour = "grey") +
+  ggplot2::scale_y_continuous(labels = scales::label_dollar(scale = 1e-3, suffix = "K")) +
+  ggplot2::labs(title = "Portfolio Dollar Gamma", x = "F ($/bbl)", y = "Gamma") +
+  ggplot2::theme_minimal()
+
+plot_port_mtm / plot_port_gamma +
+  patchwork::plot_annotation(
+    title = "Portfolio Profile vs WTI Futures Price",
+    theme = ggplot2::theme(plot.title = ggplot2::element_text(size = 13, face = "bold"))
+  )
+```
+
+The MTM profile reveals the portfolio's directionality is net negative and slightly curves down as price increases. Gamma is lowest at $50 and highest around $65, which corresponds to Positions 2 and 1 respectively. Gamma also dips to a local minimum around $80 before increasing again, which matches with Position 3. For a daily delta-hedger, rebalancing frequently is the most urgent in the $60-70 in order to retrieve relevant delta for any small price changes. Around the $75-85 range, delta values are likely relevant for longer.
+
+## Question 2 
+
+In this current market, our portfolio Greeks are as follows:
+
+```{r q2}
+port_total <- port_greeks %>%
+  dplyr::summarise(
+    pos          = "Portfolio",
+    delta_dollar = sum(delta_dollar),
+    gamma_dollar = sum(gamma_dollar),
+    vega_dollar  = sum(vega_dollar),
+    theta_dollar = sum(theta_dollar)
+  )
+
+port_greeks %>%
+  dplyr::select(pos, delta_dollar, gamma_dollar, vega_dollar, theta_dollar) %>%
+  dplyr::bind_rows(port_total) %>%
+  gt::gt() %>%
+  gt::tab_header(
+    title    = "Portfolio Greeks at $73/bbl",
+  ) %>%
+  gt::cols_label(
+    pos          = "Position",
+    delta_dollar = "Delta",
+    gamma_dollar = "Gamma",
+    vega_dollar  = "Vega",
+    theta_dollar = "Theta"
+  ) %>%
+  gt::fmt_number(
+    columns  = c(delta_dollar, gamma_dollar, vega_dollar, theta_dollar),
+    decimals = 0, use_seps = TRUE
+  ) %>%
+  gt::tab_style(
+    style     = gt::cell_text(weight = "bold"),
+    locations = gt::cells_body(rows = pos == "Portfolio")
+  )
+
+```
+
+Across the entire portfolio, delta does not change sign in this price range:
+
+```{r}
+delta_sweep <- greek_curves %>%
+  dplyr::group_by(F_values) %>%
+  dplyr::summarise(port_delta = sum(delta_dollar), .groups = "drop") %>%
+  dplyr::arrange(F_values)
+
+sign_changes <- delta_sweep %>%
+  dplyr::mutate(sign = sign(port_delta), lag_sign = dplyr::lag(sign)) %>%
+  dplyr::filter(!is.na(lag_sign), sign != lag_sign)
+
+ggplot2::ggplot(delta_sweep, ggplot2::aes(F_values, port_delta)) +
+    ggplot2::geom_line(linewidth = 0.9, colour = "blue") +
+    ggplot2::geom_vline(xintercept = F_0, linetype = "dashed", colour = "grey") +
+    ggplot2::scale_y_continuous(labels = scales::label_dollar(scale = 1e-6, suffix = "M")) +
+    ggplot2::labs(
+      title    = "Portfolio Dollar Delta vs WTI Futures Price",
+      x        = "F ($/bbl)",
+      y        = "Delta"
+    ) +
+    ggplot2::theme_minimal()
+
+```
+
+## Question 3 
+
+```{r q3}
+dF    <- 17
+d_vol <- 0.2
+dt    <- 1 / 365  
+
+diff_vanna <- function(F, K, T2M, sigma, type) {
+  up_spot_up_vol <- black76(F + step_spot, K, T2M, sigma + step_vol, type)
+  up_spot_down_vol <- black76(F + step_spot, K, T2M, sigma - step_vol, type)
+  down_spot_up_vol <- black76(F - step_spot, K, T2M, sigma + step_vol, type)
+  down_spot_down_vol <- black76(F - step_spot, K, T2M, sigma - step_vol, type)
+  (up_spot_up_vol - up_spot_down_vol - down_spot_up_vol + down_spot_down_vol) / (4 * step_spot * step_vol)
+}
+
+# New attributions
+new_port_greeks <- port_greeks %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(
+    vanna = diff_vanna(F_0, K, T2M, sigma, type),
+    vanna_dollar = vanna * n * mult,
+    price_old = black76(F_0, K, T2M, sigma, type),
+
+    # Update to new values
+    sigma = sigma + d_vol,
+    T2M = T2M - dt,
+
+    # Calculate with new values
+    price_new = black76(F_0 + dF, K, T2M, sigma, type),
+    actual_pnl = (price_new - price_old) * n * mult,
+
+    pnl_delta = delta_dollar * dF,
+    pnl_gamma = 0.5 * gamma_dollar * dF^2,
+    pnl_vega = vega_dollar * d_vol * 100,
+    pnl_vanna = vanna_dollar * dF * d_vol,
+    pnl_theta = theta_dollar,
+
+    attr_pnl = pnl_delta + pnl_gamma + pnl_vega + pnl_vanna + pnl_theta,
+    residual = actual_pnl - attr_pnl
+  ) %>%
+  dplyr::ungroup()
+
+# New P&L
+new_port_total <- new_port_greeks %>%
+  dplyr::select(pos, actual_pnl, pnl_delta, pnl_gamma, pnl_vega, pnl_vanna, pnl_theta, attr_pnl, residual) %>%
+  dplyr::bind_rows(
+    dplyr::summarise(.,
+      pos = "Portfolio",
+      actual_pnl = sum(actual_pnl),
+      pnl_delta = sum(pnl_delta),
+      pnl_gamma = sum(pnl_gamma),
+      pnl_vega = sum(pnl_vega),
+      pnl_vanna = sum(pnl_vanna),
+      pnl_theta = sum(pnl_theta),
+      attr_pnl = sum(attr_pnl),
+      residual = sum(residual)
+    )
+  ) %>%
+  dplyr::mutate(
+    pct_delta = pnl_delta / attr_pnl * 100,
+    pct_gamma = pnl_gamma / attr_pnl * 100,
+    pct_vega = pnl_vega / attr_pnl * 100,
+    pct_vanna = pnl_vanna / attr_pnl * 100,
+    pct_theta = pnl_theta / attr_pnl * 100
+  )
+```
+
+```{r}
+new_port_total %>%
+  gt::gt() %>%
+  gt::tab_header(
+    title = "Iran War P&L Attribution"
+  ) %>%
+  gt::tab_spanner(label = "Attributed Components ($)",
+                  columns = c(pnl_delta, pnl_gamma, pnl_vega, pnl_vanna, pnl_theta)) %>%
+  gt::tab_spanner(label = "Share of Attributed (%)",
+                  columns = c(pct_delta, pct_gamma, pct_vega, pct_vanna, pct_theta)) %>%
+  gt::cols_label(
+    pos = "Position",
+    actual_pnl = "Actual P&L ($)",
+    pnl_delta = "Delta",
+    pnl_gamma = "Gamma",
+    pnl_vega = "Vega",
+    pnl_vanna = "Vanna",
+    pnl_theta = "Theta",
+    attr_pnl = "Total Attributed ($)",
+    residual = "Residual ($)",
+    pct_delta = "Delta",
+    pct_gamma = "Gamma",
+    pct_vega = "Vega",
+    pct_vanna = "Vanna",
+    pct_theta = "Theta"
+  ) %>%
+  gt::fmt_number(
+    columns  = c(actual_pnl, pnl_delta, pnl_gamma, pnl_vega, pnl_vanna, pnl_theta, attr_pnl, residual),
+    decimals = 0, use_seps = TRUE
+  ) %>%
+  gt::fmt_number(
+    columns  = c(pct_delta, pct_gamma, pct_vega, pct_vanna, pct_theta),
+    decimals = 1
+  ) %>%
+  gt::tab_style(
+    style = gt::cell_text(weight = "bold"),
+    locations = gt::cells_body(rows = pos == "Portfolio")
+  )
+```
+
+Position 3 dominates the loss. Greek attribution is reliable in this case for a 5% error margin level since the residual is within that limit of the actual P&L despite central difference approximation for the first two positions having significant errors. These errors happened because the estimation was made for $90, which is far above the strikes of those positions. 
+
+## Question 4
+
+a.
+
+```{r q4}
+# Portfolio delta and gamma
+port_delta_gamma <- port_greeks %>%
+  dplyr::summarise(
+    port_delta = sum(delta_dollar),
+    port_gamma = sum(gamma_dollar)
+  )
+
+dF_seq <- seq(-20, 20, by = 1)
+
+delta_gamma_pnl <- purrr::map_dfr(dF_seq, function(df) {
+  actual <- port %>%
+    dplyr::rowwise() %>%
+    dplyr::mutate(
+      pnl = (black76(F_0 + df, K, T2M, sigma, type) -
+             black76(F_0, K, T2M, sigma, type)) * n * mult
+    ) %>%
+    dplyr::ungroup() %>%
+    dplyr::summarise(actual = sum(pnl)) %>%
+    dplyr::pull(actual)
+
+  attributed <- port_delta_gamma$port_delta * df + 0.5 * port_delta_gamma$port_gamma * df^2
+
+  tibble::tibble(
+    dF = df,
+    actual = actual,
+    attributed = attributed,
+    residual = actual - attributed
+  )
+})
+
+delta_gamma_pnl_long <- delta_gamma_pnl %>%
+  tidyr::pivot_longer(cols = c(actual, attributed, residual),
+               names_to = "series", values_to = "pnl") %>%
+  dplyr::mutate(series = factor(series,
+                         levels = c("actual", "attributed", "residual"),
+                         labels = c("Actual", "Attributed", "Residual")))
+
+threshold <- delta_gamma_pnl %>%
+  # filter(dF != 0, actual != 0) %>%
+  dplyr::mutate(resid_pct = abs(residual) / abs(actual) * 100) %>%
+  dplyr::filter(resid_pct > 5) %>%
+  dplyr::mutate(side = dplyr::if_else(dF < 0, "Downside", "Upside")) %>%
+  dplyr::group_by(side) %>%
+  dplyr::slice_min(abs(dF), n = 1) %>%
+  dplyr::ungroup() %>%
+  dplyr::select(side, dF, actual, attributed, residual, resid_pct)
+```
+
+```{r, echo=FALSE}
+ggplot2::ggplot(delta_gamma_pnl_long, ggplot2::aes(dF, pnl, colour = series, linetype = series)) +
+  ggplot2::geom_line(linewidth = 0.9) +
+  ggplot2::geom_vline(xintercept = 17,  linetype = "dotted", colour = "grey") +
+  ggplot2::geom_hline(yintercept =  0,  colour = "grey", linewidth = 0.3) +
+  ggplot2::annotate("text", x = 17.3, y = max(delta_gamma_pnl$actual) * 0.7,
+           label = "Iran War", hjust = 0, size = 3,
+           colour = "grey") +
+  ggplot2::scale_y_continuous(labels = scales::label_dollar(scale = 1e-6, suffix = "M")) +
+  ggplot2::scale_colour_manual(values = c("blue", "orange", "red")) +
+  ggplot2::scale_linetype_manual(values = c("solid", "dashed", "dotted")) +
+  ggplot2::labs(
+    title = "Greek Approximation Breakdown",
+    x = "Change in F ($/bbl)",
+    y = "Portfolio P&L ($)"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(legend.position = "right")
+
+threshold %>%
+  gt::gt() %>%
+  gt::tab_header(
+    title = "5% Residual Threshold of Actual P&L"
+  ) %>%
+  gt::cols_label(
+    side = "Direction",
+    dF = "Change in F ($/bbl)",
+    actual = "Actual P&L ($)",
+    attributed = "Attributed P&L ($)",
+    residual = "Residual ($)",
+    resid_pct = "Absolute Ratio (%)"
+  ) %>%
+  gt::fmt_number(columns = c(actual, attributed, residual),
+                 decimals = 0, use_seps = TRUE) %>%
+  gt::fmt_number(columns = resid_pct, decimals = 1) 
+```
+
+b. In extreme scenarios, risk management using Greeks breaks down because the estimation of actual P&L using attributed P&L has higher error than an acceptable margin. Other tools are needed to accurately estimate P&L in extreme scenarios.
+
+## Question 5 
+
+- MTM profile and Gammas: The portfolio MTM curve slightly curves downwards across this range. MTM is highest at $50 and lowest at $100 so the portfolio benefits more as WTI prices decrease. With high gamma around $65 and $100, rebalancing needs to be done once or more each day while daily rebalancing for the $75-85 region and other ranges is enough for accurate delta. Matching to the positions, rebalancing once daily is enough for the $55 and $80 strikes while the $70 strike requires more frequency. Furthermore, the left region to Position 2 resulted in negative gamma, which increased to positive until Position 1 and decreased again until Position 3.
+
+- Iran scenario: P3 was the dominant loss source with Delta being the primary driver. Since this position shorted in the money calls at $80, it mainly drove the portfolio at the $90 level and suffered significant losses.
+
+- The role of Vanna: Since vanna's P&L contribution is proportional to the change in price and volatility at the same time, having a large price change and vol spike will cause significant contribution from vanna in this situation.
+
+- Greek approximation breakdown: At extreme moves, Taylor approximation with linear and quadratic scaling around a specific point loses effectiveness because geopolitical events deviate prices too far away from the current price for the estimation to hold true anymore. Traditionally, assumptions of small market deviations hold and delta-hedging works, but real desks should consider actual P&L evaluation at further ranges as well as introducing models that integrate jumps to account for sudden moves.
